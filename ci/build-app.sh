@@ -1,7 +1,7 @@
 #!/bin/bash
 # GitHub Actions macOS 编译：产物是编译好的小猫咪.app，打开直接用，不再首次编译。
 set -euo pipefail
-VERSION="${1:?版本号，如 1.22}"
+VERSION="${1:?版本号，如 1.23}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 # 版本号以标签为准，写进源码和 Info.plist，保证三处一致
