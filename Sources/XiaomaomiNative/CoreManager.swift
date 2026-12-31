@@ -97,7 +97,8 @@ final class CoreManager {
     }
     struct SpeedTiming { var conn: Double; var ttfb: Double; var total: Double; var viaTun: Bool }
     struct SpeedOutcome { var ms: Int?; var detail: String; var headline: String? = nil }
-    // v1.19 测速换思路：照 Mac App 版已真机验证的 curl 子进程做法，
+    // v1.23 国外测速照 Clash Verge 内核 delay 接口（见 speedTestSync 国外段）；
+    // 国内仍照 Mac App 版 ping+下载（真机已通）。此前 v1.19 测速换思路：照 Mac App 版 curl 子进程做法，
     // 但全部跑在真线程（Thread）上，绝不进 Swift 协作线程池。
     // v1.13-v1.16 在任务组里同步等 curl 把协作线程堵死；v1.17/v1.18
     // 改内核 delay 接口 + URLSession 真机还是测不通。App 版 Python
@@ -283,64 +284,105 @@ final class CoreManager {
             }
             return SpeedOutcome(ms: nil, detail: lines.joined(separator: "\n"), headline: "不通")
         }
-        // 国外照 App 版 speed_global()：没启动先提示，不测
+        // v1.23 国外照 Clash Verge 内核测法（Wu 定再写一版）：
+        // 不 ping、不下载、不自己发小包。调 mihomo 控制接口
+        // GET /proxies/{当前节点}/delay?url=http://cp.cloudflare.com/generate_204&timeout=毫秒
+        // 内核自己经节点发 HEAD 测延迟返回毫秒（Verge 默认地址/口径）。
+        // 当前节点从 GLOBAL 的 now 逐层解析到最终节点，节点名严格编码，
+        // 控制接口走无代理 session + Bearer 密码（v1.18 已修端口/密码/编码）。
+        // Wu 限整轮 10 秒：解析+第一次+重试一次全在 10 秒预算内，
+        // 第一次失败/超时自动重试一次，两次都不通显示不通，不无限转。
         if !running {
             return SpeedOutcome(ms: nil,
-                detail: "🌍 国外测速\n还没启动小猫咪，先打开首页系统代理或虚拟网卡开关再测",
+                detail: "🌍 国外测速（内核测速，照 Clash Verge）\n内核还没启动，先打开首页系统代理或虚拟网卡开关再测",
                 headline: "未启动")
         }
-        var ports: [Int] = []
-        for p in [effectiveProxyPort(settings: settings), settings.mixedPort, 7890] {
-            if !ports.contains(p) { ports.append(p) }
+        let deadline = Date().addingTimeInterval(9.5)
+        var lines = ["🌍 国外测速（内核测速，照 Clash Verge：内核经节点测延迟）"]
+        // 1) 解析当前节点：GLOBAL -> now -> now ... -> 最终节点
+        let proxiesResult = controllerSync("GET", "/proxies", settings: settings,
+                                           timeout: 2, gen: gen)
+        if speedIsCancelled(gen) { return SpeedOutcome(ms: nil, detail: "") }
+        guard let proxies = proxiesResult.0?["proxies"] as? [String: Any] else {
+            lines.append("连不上内核控制接口：" + (proxiesResult.1 ?? "无响应"))
+            lines.append("检查：内核是否在跑、控制端口/密码是否与配置一致")
+            return SpeedOutcome(ms: nil, detail: lines.joined(separator: "\n"), headline: "不通")
         }
-        let sites: [(String, [String])] = [
-            ("YouTube", ["https://www.youtube.com/generate_204", "https://www.youtube.com"]),
-            ("TikTok", ["https://www.tiktok.com"]),
-            ("谷歌", ["https://www.gstatic.com/generate_204", "https://www.google.com"])]
-        let box = SpeedBox()
-        let group = DispatchGroup()
-        for site in sites {
-            group.enter()
-            Thread.detachNewThread { [self] in
-                var found: SpeedTiming? = nil
-                var diag: [String] = []
-                outer: for url in site.1 {
-                    for port in ports {
-                        if speedIsCancelled(gen) { break outer }
-                        let r = curlProbe(url: url, port: port, useRange: true, follow: false, gen: gen)
-                        diag.append(r.1)
-                        if let t = r.0 { found = t; break outer }
-                    }
-                    if speedIsCancelled(gen) { break outer }
-                    let r = curlProbe(url: url, port: nil, useRange: true, follow: false, gen: gen)
-                    diag.append(r.1)
-                    // v1.22 修编译失败：r 是 let 元组，不能给 r.0 的属性赋值，
-                    // 先取到 var 再改 viaTun（Wu 真机报错 CoreManager.swift:317）
-                    if var t = r.0 { t.viaTun = true; found = t; break outer }
-                }
-                box.set(site.0, found, diag)
-                group.leave()
+        var chain: [String] = []
+        var node = "GLOBAL"
+        var visited = Set<String>()
+        while let item = proxies[node] as? [String: Any],
+              let now = item["now"] as? String, !now.isEmpty,
+              now != node, !visited.contains(now) {
+            visited.insert(node)
+            chain.append(node)
+            node = now
+            if chain.count >= 10 { break }
+        }
+        if chain.isEmpty {
+            lines.append("当前节点：\(node)")
+        } else {
+            lines.append("当前节点：\(node)（" + (chain + [node]).joined(separator: " → ") + "）")
+        }
+        lines.append("测速地址：http://cp.cloudflare.com/generate_204")
+        // 2) 内核 delay：第一次失败/超时重试一次（照 Verge），总预算 10 秒内
+        let enc = pathEncode(node)
+        var lastError = ""
+        for attempt in 1...2 {
+            if speedIsCancelled(gen) { return SpeedOutcome(ms: nil, detail: "") }
+            let remain = deadline.timeIntervalSinceNow
+            if remain < 1 {
+                lines.append("第 \(attempt) 次：没时间了（整轮限 10 秒）")
+                break
             }
-        }
-        let waitResult = group.wait(timeout: .now() + 9)
-        let userCancelled = speedIsCancelled(gen)
-        if waitResult == .timedOut && !userCancelled { cancelSpeed() }
-        if userCancelled { return SpeedOutcome(ms: nil, detail: "") }
-        let headline = box.timing("YouTube")?.conn ?? box.timing("TikTok")?.conn ?? box.timing("谷歌")?.conn
-        var detail = "🌍 国外测速（经代理端口测节点，通不代表虚拟网卡通）"
-        for site in sites {
-            if let t = box.timing(site.0) {
-                let ttfbText = t.ttfb > 0 ? String(format: "%.0f ms", t.ttfb * 1000.0) : "—"
-                var line = String(format: "%@：连接 %.0f ms，首字节 %@，总用时 %.2f 秒",
-                                  site.0, t.conn * 1000.0, ttfbText, t.total)
-                if t.viaTun { line += "（经虚拟网卡）" }
-                detail += "\n" + line
-            } else {
-                detail += "\n" + site.0 + "：不通（节点不可用或超时）"
+            // 第一次最多 4.5 秒，给重试留时间；第二次用完剩余预算
+            let budget = attempt == 1 ? min(4.5, remain - 0.3) : remain - 0.3
+            let kernelTimeout = max(500, Int((budget - 0.4) * 1000))
+            let path = "/proxies/\(enc)/delay?url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204&timeout=\(kernelTimeout)"
+            let started = Date()
+            let result = controllerSync("GET", path, settings: settings,
+                                        timeout: budget, gen: gen)
+            if speedIsCancelled(gen) { return SpeedOutcome(ms: nil, detail: "") }
+            let elapsed = Date().timeIntervalSince(started)
+            if let ms = (result.0?["delay"] as? NSNumber)?.intValue, ms > 0 {
+                lines.append(attempt == 1
+                    ? "第 1 次：\(ms) ms"
+                    : "第 2 次（重试）：\(ms) ms")
+                lines.append("结果：\(ms) ms（内核经节点测的延迟，通不代表虚拟网卡通）")
+                return SpeedOutcome(ms: ms, detail: lines.joined(separator: "\n"))
             }
+            lastError = result.1 ?? "内核返回无延迟（节点不通或超时）"
+            let label = attempt == 1 ? "第 1 次" : "第 2 次（重试）"
+            lines.append(String(format: "%@：不通（%.1f 秒，%@）", label, elapsed, lastError))
         }
-        return SpeedOutcome(ms: headline.map { max(1, Int($0 * 1000.0)) }, detail: detail,
-                            headline: headline == nil ? "不通" : nil)
+        lines.append("结果：不通（两次都没测到，节点不可用或超时）")
+        return SpeedOutcome(ms: nil, detail: lines.joined(separator: "\n"), headline: "不通")
+    }
+    // 同步桥：真线程里等控制接口结果（URLSession 异步挂起不堵协作池），
+    // 取消/超时立即返回，旧结果靠代次作废。结果盒子锁保护不捕获 var。
+    final class ControllerBox {
+        private let lock = NSLock()
+        private var value: ([String: Any]?, String?)?
+        func set(_ v: ([String: Any]?, String?)) {
+            lock.lock(); value = v; lock.unlock()
+        }
+        func get() -> ([String: Any]?, String?)? {
+            lock.lock(); defer { lock.unlock() }; return value
+        }
+    }
+    private func controllerSync(_ method: String, _ path: String, settings: Settings,
+                                timeout: Double, gen: Int) -> ([String: Any]?, String?) {
+        let box = ControllerBox()
+        Task { [self] in
+            box.set(await controllerDetailed(method, path, settings: settings, timeout: timeout))
+        }
+        let deadline = Date().addingTimeInterval(timeout + 0.1)
+        while Date() < deadline {
+            if speedIsCancelled(gen) { return (nil, "已取消") }
+            if let v = box.get() { return v }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return (nil, "等内核控制接口超时")
     }
     // 单次 curl 探测（照 App 版 _curl）：port 非 nil 经代理端口，
     // nil 直连 --noproxy *（绕系统代理，开虚拟网卡时走 TUN）。

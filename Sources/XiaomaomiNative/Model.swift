@@ -5,7 +5,7 @@ import AppKit
 // 小猫咪苹果原生版 v1.04（照确认效果图：独立框统一美化/大小一致/可删可调/显示设置恢复/三主题）
 // 原生 SwiftUI，不用 Python、不开本地网页。数据目录与 v0.92 共用，
 // 配置/订阅/常驻服务状态文件同名，两个版本可互换使用同一份配置。
-let APP_VERSION = "1.22"
+let APP_VERSION = "1.23"
 // v1.15: 原版独立仓库（不再指 App 版 xiaomaomi-mac），仓库地址按钮直达下载页
 let REPO_URL = "https://github.com/wuyaohu806/xiaomaomi-mac-native/releases"
 
@@ -466,9 +466,9 @@ final class AppState: ObservableObject {
             return
         }
         speedTesting = cn ? 1 : 2
-        // v1.21 照 App 版：一点底下立刻出紫框显示正在测速（旧版等测完
+        // v1.21/v1.23：一点底下立刻出紫框显示正在测速（旧版等测完
         // 才出框，卡住时什么都看不到，Wu 照片实证），最多 10 秒
-        speedDetail = "⏳ 正在测速…（国内多源并行/国外三站并行，最多 10 秒）"
+        speedDetail = cn ? "⏳ 正在测速…（国内多源并行，最多 10 秒）" : "⏳ 正在测速…（内核测当前节点延迟，失败重试一次，最多 10 秒）"
         message = cn ? "正在国内测速…（点取消可停）" : "正在国外测速…（点取消可停）"
         speedGen += 1
         let gen = speedGen
