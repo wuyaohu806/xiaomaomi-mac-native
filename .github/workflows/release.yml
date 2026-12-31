@@ -1,0 +1,36 @@
+name: 编译发布小猫咪 Mac 原生版
+on:
+  push:
+    tags: ["native-v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号，如 1.22"
+        required: true
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: 定版本号
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#native-v}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 编译 App（双架构，打开直接用）
+        run: bash ci/build-app.sh "${{ steps.ver.outputs.version }}"
+      - name: 发布 Release（标签 native-v 前缀，与软件检查更新对上）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: native-v${{ steps.ver.outputs.version }}
+          name: 小猫咪 Mac 原生版 v${{ steps.ver.outputs.version }}
+          body: |
+            编译好的 App，下载解压直接打开，不用再编译。
+            原文件名：小猫咪-Mac原生版App-v${{ steps.ver.outputs.version }}.zip
+            包里不带配置和订阅，打开后自己导入。
+          files: dist/xiaomaomi-mac-native-v${{ steps.ver.outputs.version }}.zip
