@@ -639,13 +639,7 @@ struct StatusPage: View {
                         speedHalf(title: "国外测速", value: state.speedOut, cn: false, width: half)
                     }
                 }.frame(height: 56)
-                if !state.speedDetail.isEmpty {
-                    Text(state.speedDetail)
-                        .font(.system(size: 14)).foregroundColor(.white)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 12).padding(.horizontal, 16)
-                        .background(Color(hex: 0x4c1d95)).cornerRadius(16)
-                }
+                // v1.23：测速进度紫条隐藏（Wu 要求），只留结果数字和底部提示
             }
         }
     }
