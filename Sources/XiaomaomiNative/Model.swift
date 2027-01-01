@@ -6,7 +6,7 @@ import ServiceManagement
 // 小猫咪苹果原生版 v1.04（照确认效果图：独立框统一美化/大小一致/可删可调/显示设置恢复/三主题）
 // 原生 SwiftUI，不用 Python、不开本地网页。数据目录与 v0.92 共用，
 // 配置/订阅/常驻服务状态文件同名，两个版本可互换使用同一份配置。
-let APP_VERSION = "1.24"
+let APP_VERSION = "1.25"
 // v1.15: 原版独立仓库（不再指 App 版 xiaomaomi-mac），仓库地址按钮直达下载页
 let REPO_URL = "https://github.com/wuyaohu806/xiaomaomi-mac-native/releases"
 
@@ -253,6 +253,7 @@ final class AppState: ObservableObject {
             save()
             refreshStatus()
             refreshFiles()
+            loadPlan() // 导入/切换/更新后用量跟着刷（10 分钟缓存不重复请求）
         }
     }
 
@@ -334,6 +335,7 @@ final class AppState: ObservableObject {
                 try core.generateRuntime(settings: settings)
                 if running { try await core.reloadRuntime(settings: settings) }
             } catch { settings.startup = prev; throw error }
+            loadPlan(force: true)
             return "✅ 订阅已更新：\(name)"
         }
     }
@@ -481,8 +483,8 @@ final class AppState: ObservableObject {
     }
     // MARK: 拖动排版保存（与 Mac 版 ui_layout 同格式）
     func saveLayout() { save() }
-    func loadPlan() {
-        Task { if let p = await core.planInfo(settings: settings) { plan = p } }
+    func loadPlan(force: Bool = false) {
+        Task { if let p = await core.planInfo(settings: settings, force: force) { plan = p } }
     }
     func speedTest(cn: Bool) {
         // v1.12 测速不占 busy 锁、可以取消：旧版走 run() 锁住整个界面，

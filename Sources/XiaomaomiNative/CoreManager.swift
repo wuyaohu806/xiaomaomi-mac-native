@@ -69,31 +69,90 @@ final class CoreManager {
         }
     }
     /// 流量套餐：读订阅响应头 subscription-userinfo（与 Mac 版同口径）
-    func planInfo(settings: Settings) async -> PlanInfo? {
-        var urlStr = settings.subscriptionURL.trimmingCharacters(in: .whitespaces)
-        if urlStr.isEmpty, !settings.startup.isEmpty,
-           let text = try? String(contentsOfFile: filesDir + "/" + settings.startup, encoding: .utf8) {
-            urlStr = regex("(?m)^[ \t]+url:\\s*(https?://\\S+)", in: text) ?? ""
+    /// v1.24 真机无数值根因：原生版只发带 Range 的 GET 且走系统代理，
+    /// 部分机场/CDN 对 Range 请求回 206 缓存响应不带用量头，系统代理
+    /// 指向没跑的内核时请求直接失败；Mac 版一直是直连先 HEAD 再 GET
+    /// Range，所以有数值。另配置文件里带引号的 provider url 旧正则
+    /// 提取不到。修：照 Mac 版直连 HEAD→GET Range，直连不通再走系统
+    /// 代理兜底；地址从订阅设置/runtime/启动文件/订阅文件依次找，
+    /// 引号写法都认。
+    private func providerURL(in text: String) -> String {
+        var inProviders = false
+        for line in text.components(separatedBy: "\n") {
+            if line.hasPrefix("proxy-providers:") { inProviders = true; continue }
+            if let first = line.first, first.isLetter || first == "_" || first == "-",
+               line.contains(":") { inProviders = false }
+            guard inProviders, line.contains("url:") else { continue }
+            let tail = line.components(separatedBy: "url:").dropFirst().joined(separator: "url:")
+            if let u = regex("(https?://[^\\s'\"},]+)", in: tail) { return u }
         }
-        guard let url = URL(string: urlStr), urlStr.hasPrefix("http") else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
-        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        guard let (_, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              let info = http.value(forHTTPHeaderField: "subscription-userinfo") else { return nil }
-        var plan = PlanInfo(); plan.loaded = true
+        return ""
+    }
+    private func parsePlanHeader(_ info: String) -> PlanInfo? {
+        var plan = PlanInfo(); var seen = false
         for part in info.split(separator: ";") {
             let kv = part.split(separator: "=", maxSplits: 1)
-            guard kv.count == 2, let n = Int64(kv[1].trimmingCharacters(in: .whitespaces)) else { continue }
-            switch kv[0].trimmingCharacters(in: .whitespaces) {
-            case "upload", "download": plan.used += n
-            case "total": plan.total = n
-            case "expire": plan.expire = n
+            guard kv.count == 2,
+                  let n = Double(kv[1].trimmingCharacters(in: .whitespaces)) else { continue }
+            switch kv[0].trimmingCharacters(in: .whitespaces).lowercased() {
+            case "upload", "download": plan.used += Int64(n); seen = true
+            case "total": plan.total = Int64(n); seen = true
+            case "expire": plan.expire = Int64(n); seen = true
             default: break
             }
         }
+        guard seen else { return nil }
+        plan.loaded = true
         return plan
+    }
+    private var planCache: (at: Date, key: String, plan: PlanInfo)?
+    func planInfo(settings: Settings, force: Bool = false) async -> PlanInfo? {
+        var candidates: [String] = []
+        let sub = settings.subscriptionURL.trimmingCharacters(in: .whitespaces)
+        if sub.hasPrefix("http"), !sub.contains("example.com") { candidates.append(sub) }
+        for path in [runtimePath,
+                     settings.startup.isEmpty ? "" : filesDir + "/" + settings.startup,
+                     filesDir + "/订阅.yaml"] where !path.isEmpty {
+            if let text = try? String(contentsOfFile: path, encoding: .utf8) {
+                let u = providerURL(in: text)
+                if u.hasPrefix("http"), !candidates.contains(u) { candidates.append(u) }
+            }
+        }
+        // 10 分钟缓存（Mac 版 30 分钟）：开关/刷新频繁触发不 hammer 机场，
+        // 订阅地址变了 key 变自动失效；拿不到不缓存，下次还重试
+        let cacheKey = candidates.joined(separator: "|")
+        if !force, let c = planCache, c.key == cacheKey,
+           Date().timeIntervalSince(c.at) < 600 { return c.plan }
+        // 直连会话（不走系统代理，与 Mac 版 _opener(False) 同口径）
+        let directCfg = URLSessionConfiguration.ephemeral
+        directCfg.connectionProxyDictionary = [:]
+        directCfg.timeoutIntervalForRequest = 8
+        let direct = URLSession(configuration: directCfg)
+        for urlStr in candidates {
+            guard let url = URL(string: urlStr) else { continue }
+            // 直连 HEAD → 直连 GET Range → 系统代理 HEAD → 系统代理 GET Range
+            for (session, method) in [(direct, "HEAD"), (direct, "GET"),
+                                      (URLSession.shared, "HEAD"), (URLSession.shared, "GET")] {
+                var req = URLRequest(url: url, timeoutInterval: 8)
+                req.httpMethod = method
+                req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
+                if method == "GET" { req.setValue("bytes=0-0", forHTTPHeaderField: "Range") }
+                guard let (_, resp) = try? await session.data(for: req),
+                      let http = resp as? HTTPURLResponse else { continue }
+                var info = http.value(forHTTPHeaderField: "subscription-userinfo") ?? ""
+                if info.isEmpty { // 响应头大小写兜底
+                    for (k, v) in http.allHeaderFields
+                    where String(describing: k).lowercased() == "subscription-userinfo" {
+                        info = String(describing: v)
+                    }
+                }
+                if let plan = parsePlanHeader(info) {
+                    planCache = (Date(), cacheKey, plan)
+                    return plan
+                }
+            }
+        }
+        return nil
     }
     struct SpeedTiming { var conn: Double; var ttfb: Double; var total: Double; var viaTun: Bool }
     struct SpeedOutcome { var ms: Int?; var detail: String; var headline: String? = nil }
