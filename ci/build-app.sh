@@ -26,7 +26,7 @@ for ARCH in x86_64 arm64; do
   swiftc -O -num-threads "$(sysctl -n hw.ncpu)" -swift-version 5 -parse-as-library \
     -module-name XiaomaomiNative -suppress-warnings \
     -o "/tmp/xiaomaomi-$ARCH" Sources/XiaomaomiNative/*.swift \
-    -framework SwiftUI -framework AppKit -target "$ARCH-apple-macosx13.0"
+    -framework SwiftUI -framework AppKit -framework ServiceManagement -target "$ARCH-apple-macosx13.0"
 done
 lipo -create /tmp/xiaomaomi-x86_64 /tmp/xiaomaomi-arm64 -output "$APP/Contents/MacOS/小猫咪"
 chmod +x "$APP/Contents/MacOS/小猫咪"
