@@ -1755,37 +1755,74 @@ final class CoreManager {
         guard currentApp.hasSuffix(".app") else {
             throw CoreError.msg("当前不是从 App 打开的，没法自动替换，点仓库地址手动下载 v\(latestVer)")
         }
-        // 替换脚本：等本进程退出→旧版改名备份→新版移入→失败退回→打开新版
+        // 替换脚本：等本进程退出→新版先拷到暂存→核对版本→旧版改名备份→
+        // 暂存移入→再核对→打开新版。App 在下载文件夹打开时 macOS 会隔离
+        // 移位（App Translocation），bundlePath 是只读临时副本，移不动也
+        // 不能替换，旧脚本就静默打开旧版（v1.24 升 v1.25 真机复现）。
+        // 这种情况直接装到 ~/Applications；原地替换失败也兜底装那里，
+        // 全程写日志，不再假报成功。
         let pid = ProcessInfo.processInfo.processIdentifier
         let script = work + "/swap.sh"
         func q(_ s: String) -> String {
             "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }
+        let home = NSHomeDirectory()
+        let fallbackApp = home + "/Applications/小猫咪.app"
+        let translocated = currentApp.contains("/AppTranslocation/")
+        let inDownloads = currentApp.hasPrefix(home + "/Downloads/")
+        let targetApp = (translocated || inDownloads) ? fallbackApp : currentApp
+        let logDir = home + "/Library/Logs"
+        try? fm.createDirectory(atPath: logDir, withIntermediateDirectories: true)
+        let logPath = logDir + "/xiaomaomi-update.log"
         let sh = """
         #!/bin/sh
+        exec >>\(q(logPath)) 2>&1
+        echo "=== $(date) update to v\(latestVer) cur=\(currentApp) target=\(targetApp) translocated=\(translocated) ==="
         for i in $(seq 1 100); do kill -0 \(pid) 2>/dev/null || break; sleep 0.2; done
-        if kill -0 \(pid) 2>/dev/null; then exit 1; fi
-        CUR=\(q(currentApp)); NEW=\(q(newApp)); BAK=\(q(currentApp + ".bak-" + APP_VERSION))
-        rm -rf "$BAK"
-        if mv "$CUR" "$BAK"; then
-          if ditto "$NEW" "$CUR"; then
-            xattr -dr com.apple.quarantine "$CUR" 2>/dev/null
-            open "$CUR"
-          else
-            rm -rf "$CUR"; mv "$BAK" "$CUR"; open "$CUR"
+        if kill -0 \(pid) 2>/dev/null; then echo "old process still running, abort"; exit 1; fi
+        NEW=\(q(newApp)); VER=\(q(latestVer)); FALLBACK=\(q(fallbackApp))
+        install_to() {
+          DEST="$1"; BAK="$DEST.bak-\(APP_VERSION)"; STAGE="$DEST.update-stage"
+          mkdir -p "$(dirname "$DEST")" || return 1
+          rm -rf "$STAGE"
+          ditto "$NEW" "$STAGE" || { echo "ditto to stage failed: $STAGE"; rm -rf "$STAGE"; return 1; }
+          xattr -dr com.apple.quarantine "$STAGE" 2>/dev/null
+          V=$(defaults read "$STAGE/Contents/Info" CFBundleShortVersionString 2>/dev/null)
+          if [ "$V" != "$VER" ]; then echo "stage version mismatch: $V != $VER"; rm -rf "$STAGE"; return 1; fi
+          rm -rf "$BAK"
+          if [ -e "$DEST" ]; then
+            mv "$DEST" "$BAK" || { echo "backup move failed: $DEST"; rm -rf "$STAGE"; return 1; }
           fi
-        else
-          open "$CUR"
-        fi
+          if mv "$STAGE" "$DEST"; then
+            V=$(defaults read "$DEST/Contents/Info" CFBundleShortVersionString 2>/dev/null)
+            if [ "$V" = "$VER" ]; then echo "installed v$VER at $DEST"; open "$DEST"; return 0; fi
+            echo "installed version mismatch: $V != $VER, rollback"
+            rm -rf "$DEST"
+          else
+            echo "stage move failed: $DEST"
+          fi
+          if [ -e "$BAK" ]; then mv "$BAK" "$DEST"; fi
+          rm -rf "$STAGE"
+          return 1
+        }
+        if install_to \(q(targetApp)); then exit 0; fi
+        if [ \(q(targetApp)) != "$FALLBACK" ] && install_to "$FALLBACK"; then exit 0; fi
+        echo "update failed, reopening old app if present"
+        if [ -e \(q(currentApp)) ]; then open \(q(currentApp)); fi
+        exit 1
         """
         try sh.write(toFile: script, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = [script]
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+        p.arguments = ["/bin/sh", script]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
         try p.run()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { exit(0) }
-        return "✅ 新版本 v\(latestVer) 已下载，正在替换重启，旧版自动备份"
+        return targetApp == fallbackApp
+            ? "✅ 新版本 v\(latestVer) 已下载，正在安装到应用程序文件夹并重启"
+            : "✅ 新版本 v\(latestVer) 已下载，正在替换重启，旧版自动备份"
     }
     // 版本号逐段比数字（1.9 < 1.15），标签可带 native-v 前缀
     private func versionLess(_ a: String, _ b: String) -> Bool {

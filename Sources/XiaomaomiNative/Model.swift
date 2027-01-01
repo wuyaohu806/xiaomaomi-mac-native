@@ -6,7 +6,7 @@ import ServiceManagement
 // 小猫咪苹果原生版 v1.04（照确认效果图：独立框统一美化/大小一致/可删可调/显示设置恢复/三主题）
 // 原生 SwiftUI，不用 Python、不开本地网页。数据目录与 v0.92 共用，
 // 配置/订阅/常驻服务状态文件同名，两个版本可互换使用同一份配置。
-let APP_VERSION = "1.25"
+let APP_VERSION = "1.26"
 // v1.15: 原版独立仓库（不再指 App 版 xiaomaomi-mac），仓库地址按钮直达下载页
 let REPO_URL = "https://github.com/wuyaohu806/xiaomaomi-mac-native/releases"
 
