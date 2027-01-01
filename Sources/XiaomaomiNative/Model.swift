@@ -444,6 +444,7 @@ final class AppState: ObservableObject {
             settings.startup = last
             do { try core.generateRuntime(settings: settings) }
             catch { settings.startup = prev; throw error }
+            loadPlan(force: true) // 导入后强制刷新用量，不吃 10 分钟旧缓存
             return urls.count > 1
                 ? "✅ 已导入 \(urls.count) 个配置，启动配置：\(last)"
                 : "✅ 已导入并设为启动配置：\(last)"
@@ -457,6 +458,7 @@ final class AppState: ObservableObject {
                 try core.generateRuntime(settings: settings)
                 if running { try await core.reloadRuntime(settings: settings) }
             } catch { settings.startup = prev; throw error }
+            loadPlan(force: true) // 切换配置后强制刷新用量，不吃旧缓存
             return "✅ 已设为启动配置：\(name)"
         }
     }

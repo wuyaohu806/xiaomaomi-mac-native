@@ -73,8 +73,8 @@ final class CoreManager {
     /// 部分机场/CDN 对 Range 请求回 206 缓存响应不带用量头，系统代理
     /// 指向没跑的内核时请求直接失败；Mac 版一直是直连先 HEAD 再 GET
     /// Range，所以有数值。另配置文件里带引号的 provider url 旧正则
-    /// 提取不到。修：照 Mac 版直连 HEAD→GET Range，直连不通再走系统
-    /// 代理兜底；地址从订阅设置/runtime/启动文件/订阅文件依次找，
+    /// 提取不到。修：直连 HEAD→GET Range→GET 无 Range，直连不通再走系统
+    /// 代理同三档兜底（无 Range 档防 CDN 对 Range 回 206 不带用量头）；地址从订阅设置/runtime/启动文件/订阅文件依次找，
     /// 引号写法都认。
     private func providerURL(in text: String) -> String {
         var inProviders = false
@@ -130,13 +130,18 @@ final class CoreManager {
         let direct = URLSession(configuration: directCfg)
         for urlStr in candidates {
             guard let url = URL(string: urlStr) else { continue }
-            // 直连 HEAD → 直连 GET Range → 系统代理 HEAD → 系统代理 GET Range
-            for (session, method) in [(direct, "HEAD"), (direct, "GET"),
-                                      (URLSession.shared, "HEAD"), (URLSession.shared, "GET")] {
+            // 直连 HEAD → GET Range → GET 无 Range → 系统代理同三档。
+            // 无 Range 档是关键兜底：部分机场/CDN 对 Range 回 206
+            // 缓存响应不带用量头，普通 GET 才带（路由器版同口径）。
+            for (session, method, useRange) in [(direct, "HEAD", false), (direct, "GET", true),
+                                                (direct, "GET", false),
+                                                (URLSession.shared, "HEAD", false),
+                                                (URLSession.shared, "GET", true),
+                                                (URLSession.shared, "GET", false)] {
                 var req = URLRequest(url: url, timeoutInterval: 8)
                 req.httpMethod = method
                 req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
-                if method == "GET" { req.setValue("bytes=0-0", forHTTPHeaderField: "Range") }
+                if useRange { req.setValue("bytes=0-0", forHTTPHeaderField: "Range") }
                 guard let (_, resp) = try? await session.data(for: req),
                       let http = resp as? HTTPURLResponse else { continue }
                 var info = http.value(forHTTPHeaderField: "subscription-userinfo") ?? ""
