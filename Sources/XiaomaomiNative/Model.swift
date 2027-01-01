@@ -5,7 +5,7 @@ import AppKit
 // 小猫咪苹果原生版 v1.04（照确认效果图：独立框统一美化/大小一致/可删可调/显示设置恢复/三主题）
 // 原生 SwiftUI，不用 Python、不开本地网页。数据目录与 v0.92 共用，
 // 配置/订阅/常驻服务状态文件同名，两个版本可互换使用同一份配置。
-let APP_VERSION = "1.23"
+let APP_VERSION = "1.24"
 // v1.15: 原版独立仓库（不再指 App 版 xiaomaomi-mac），仓库地址按钮直达下载页
 let REPO_URL = "https://github.com/wuyaohu806/xiaomaomi-mac-native/releases"
 
@@ -322,7 +322,7 @@ final class AppState: ObservableObject {
         }
     }
     func checkUpdate() {
-        run("正在检查更新…") { [self] in try await core.checkAppUpdate() }
+        run("正在检查更新…") { [self] in try await core.performAppUpdate() }
     }
     func updateKernel() {
         run("正在更新内核…") { [self] in
@@ -448,11 +448,6 @@ final class AppState: ObservableObject {
         }
     }
     // MARK: 拖动排版保存（与 Mac 版 ui_layout 同格式）
-    func orderedPages() -> [Page] {
-        var out = settings.uiLayout.menu_order.compactMap { Page.fromKey($0) }
-        for pg in Page.allCases where !out.contains(pg) { out.append(pg) }
-        return out
-    }
     func saveLayout() { save() }
     func loadPlan() {
         Task { if let p = await core.planInfo(settings: settings) { plan = p } }

@@ -386,35 +386,6 @@ final class CoreManager {
     }
     // 单次 curl 探测（照 App 版 _curl）：port 非 nil 经代理端口，
     // nil 直连 --noproxy *（绕系统代理，开虚拟网卡时走 TUN）。
-    private func curlProbe(url: String, port: Int?, useRange: Bool, follow: Bool,
-                           gen: Int) -> (SpeedTiming?, String) {
-        let route = port.map { "经代理端口 \($0)" } ?? "直连"
-        var args = ["-s", "-o", "/dev/null",
-                    "--connect-timeout", "5", "--max-time", "8",
-                    "-w", "%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}"]
-        if follow { args.append("-L") }
-        if useRange { args += ["-r", "0-1023"] }
-        // --noproxy "" 清空环境 no_proxy 名单，否则名单里的域名会绕过 -x
-        if let port = port { args += ["-x", "http://127.0.0.1:\(port)", "--noproxy", ""] }
-        else { args += ["--noproxy", "*"] }
-        args.append(url)
-        let (exitCode, out) = runProc("/usr/bin/curl", args, gen: gen, seconds: 9)
-        let parts = out.split(separator: " ").compactMap { Double($0) }
-        guard parts.count >= 5 else {
-            return (nil, "\(route)：curl 退出码 \(exitCode)，无时间输出")
-        }
-        let code = Int(parts[0])
-        var conn = parts[2] > 0 ? parts[2] : parts[1]
-        if conn <= 0 { conn = parts[3] }
-        let ttfb = parts[3]; let total = parts[4]
-        // 照 App 版口径：TLS/连接连上就算通（超时也解析时间）；
-        // 407/502 是代理拒绝不算通，code 0 且非超时退出不算通
-        let ok = conn > 0 && code != 407 && code != 502 && (code >= 200 || exitCode == 28)
-        let diag = String(format: "%@：HTTP %d，curl 退出码 %d，连接 %.0f ms",
-                          route, code, exitCode, conn * 1000.0)
-        guard ok else { return (nil, diag) }
-        return (SpeedTiming(conn: conn, ttfb: ttfb, total: total, viaTun: false), diag)
-    }
     // 在真线程里同步跑 curl：输出写临时文件不用 Pipe（管道写端被
     // 子进程继承时等不到 EOF 会挂）；登记进程，取消/超时立即杀。
     private func runProc(_ path: String, _ args: [String], gen: Int, seconds: Double) -> (Int32, String) {
@@ -1568,34 +1539,99 @@ final class CoreManager {
     }
     func clearLog() { try? "".write(toFile: logPath, atomically: true, encoding: .utf8) }
 
-    // MARK: 更新
-    func checkAppUpdate() async throws -> String {
-        // v1.15: 查原版独立仓库全部 Release，只认 native-v 前缀标签取最高版，
-        // 低版本可直接升不用逐版升；不查 App 版 xiaomaomi-mac 的 mac-v 标签。
+    // MARK: 更新（v1.24 真在线更新：查新版→下载 zip→解压核对版本→
+    // 后台脚本等本进程退出后备份旧版、替换、失败退回、重新打开）
+    func performAppUpdate() async throws -> String {
         let url = URL(string: "https://api.github.com/repos/wuyaohu806/xiaomaomi-mac-native/releases?per_page=100")!
         var req = URLRequest(url: url)
         req.setValue("xiaomaomi-native", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 15
-        let (data, _) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+            throw CoreError.msg("检查更新失败（GitHub 返回 \(http.statusCode)），稍后再试")
+        }
         guard let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             throw CoreError.msg("检查更新失败，稍后再试")
         }
-        let tags: [String] = list.compactMap { $0["tag_name"] as? String }
-            .filter { $0.hasPrefix("native-v") }
-        guard let latest = tags.max(by: { versionLess($0, $1) }) else {
+        let releases = list.filter { (($0["tag_name"] as? String) ?? "").hasPrefix("native-v") }
+        guard let latest = releases.max(by: {
+            versionLess(($0["tag_name"] as? String) ?? "", ($1["tag_name"] as? String) ?? "")
+        }), let tag = latest["tag_name"] as? String else {
             throw CoreError.msg("仓库还没有发布版本，稍后再试")
         }
-        let latestVer = String(latest.dropFirst("native-v".count))
-        return versionLess("native-v" + APP_VERSION, latest)
-            ? "有新版本 v\(latestVer)，点仓库地址下载"
-            : "✅ 已是最新版 v\(APP_VERSION)"
+        let latestVer = String(tag.dropFirst("native-v".count))
+        guard versionLess(APP_VERSION, latestVer) else {
+            return "✅ 已是最新版 v\(APP_VERSION)"
+        }
+        let assets = (latest["assets"] as? [[String: Any]]) ?? []
+        guard let asset = assets.first(where: {
+            let n = ($0["name"] as? String) ?? ""
+            return n.hasSuffix(".zip") && n.contains(latestVer)
+        }), let dl = asset["browser_download_url"] as? String, let dlURL = URL(string: dl) else {
+            throw CoreError.msg("有新版本 v\(latestVer)，但没找到安装包，点仓库地址手动下载")
+        }
+        var dlReq = URLRequest(url: dlURL)
+        dlReq.timeoutInterval = 300
+        let (zipData, dlResp) = try await URLSession.shared.data(for: dlReq)
+        if let http = dlResp as? HTTPURLResponse, http.statusCode != 200 {
+            throw CoreError.msg("下载新版本失败（返回 \(http.statusCode)），旧版没动")
+        }
+        let fm = FileManager.default
+        let work = NSTemporaryDirectory() + "xiaomaomi-update-\(latestVer)"
+        try? fm.removeItem(atPath: work)
+        try fm.createDirectory(atPath: work, withIntermediateDirectories: true)
+        let zipPath = work + "/update.zip"
+        try zipData.write(to: URL(fileURLWithPath: zipPath))
+        _ = try runProcess("/usr/bin/ditto", ["-x", "-k", zipPath, work + "/x"])
+        // 解压后找 .app 并核对版本号，不对就停，旧版不动
+        var newApp = ""
+        if let en = fm.enumerator(atPath: work + "/x") {
+            for case let f as String in en where f.hasSuffix(".app") {
+                newApp = work + "/x/" + f; break
+            }
+        }
+        guard !newApp.isEmpty else {
+            throw CoreError.msg("新版本包里没找到 App，旧版没动")
+        }
+        if let plist = NSDictionary(contentsOfFile: newApp + "/Contents/Info.plist"),
+           let v = plist["CFBundleShortVersionString"] as? String, v != latestVer {
+            throw CoreError.msg("新版本包版本号对不上（包里 v\(v)），旧版没动")
+        }
+        let currentApp = Bundle.main.bundlePath
+        guard currentApp.hasSuffix(".app") else {
+            throw CoreError.msg("当前不是从 App 打开的，没法自动替换，点仓库地址手动下载 v\(latestVer)")
+        }
+        // 替换脚本：等本进程退出→旧版改名备份→新版移入→失败退回→打开新版
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let script = work + "/swap.sh"
+        let sh = """
+        #!/bin/sh
+        for i in $(seq 1 100); do kill -0 \(pid) 2>/dev/null || break; sleep 0.2; done
+        BAK="\(currentApp).bak-\(APP_VERSION)"
+        rm -rf "$BAK"
+        if mv "\(currentApp)" "$BAK" && ditto "\(newApp)" "\(currentApp)"; then
+          xattr -dr com.apple.quarantine "\(currentApp)" 2>/dev/null
+          open "\(currentApp)"
+        else
+          rm -rf "\(currentApp)"; mv "$BAK" "\(currentApp)"; open "\(currentApp)"
+        fi
+        """
+        try sh.write(toFile: script, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [script]
+        try p.run()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { exit(0) }
+        return "✅ 新版本 v\(latestVer) 已下载，正在替换重启，旧版自动备份"
     }
     // 版本号逐段比数字（1.9 < 1.15），标签可带 native-v 前缀
     private func versionLess(_ a: String, _ b: String) -> Bool {
-        let pa = a.replacingOccurrences(of: "native-v", with: "")
-            .split(separator: ".").map { Int($0) ?? 0 }
-        let pb = b.replacingOccurrences(of: "native-v", with: "")
-            .split(separator: ".").map { Int($0) ?? 0 }
+        func parts(_ v: String) -> [Int] {
+            v.replacingOccurrences(of: "native-v", with: "")
+                .split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        }
+        let pa = parts(a); let pb = parts(b)
         for i in 0..<max(pa.count, pb.count) {
             let x = i < pa.count ? pa[i] : 0
             let y = i < pb.count ? pb[i] : 0
@@ -1622,15 +1658,26 @@ final class CoreManager {
               let dlURL = URL(string: dl) else {
             throw CoreError.msg("没找到适合这台 Mac 的内核包")
         }
-        let (gz, _) = try await URLSession.shared.data(from: dlURL)
+        var dlReq = URLRequest(url: dlURL); dlReq.timeoutInterval = 300
+        let (gz, dlResp) = try await URLSession.shared.data(for: dlReq)
+        if let http = dlResp as? HTTPURLResponse, http.statusCode != 200 {
+            throw CoreError.msg("下载内核失败（返回 \(http.statusCode)），旧内核没动")
+        }
         let tmpGz = home + "/mihomo.gz"
         try gz.write(to: URL(fileURLWithPath: tmpGz))
         _ = try runProcess("/bin/sh", ["-c", "/usr/bin/gzip -dc '\(tmpGz)' > '\(corePath).new'"])
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: corePath + ".new")
-        if FileManager.default.fileExists(atPath: corePath) {
-            try FileManager.default.removeItem(atPath: corePath)
+        // 先备份旧内核再替换，替换失败退回，不留没内核的空档
+        let bak = corePath + ".bak"
+        try? FileManager.default.removeItem(atPath: bak)
+        let hadOld = FileManager.default.fileExists(atPath: corePath)
+        if hadOld { try FileManager.default.moveItem(atPath: corePath, toPath: bak) }
+        do {
+            try FileManager.default.moveItem(atPath: corePath + ".new", toPath: corePath)
+        } catch {
+            if hadOld { try? FileManager.default.moveItem(atPath: bak, toPath: corePath) }
+            throw error
         }
-        try FileManager.default.moveItem(atPath: corePath + ".new", toPath: corePath)
         _ = try? runProcess("/usr/bin/codesign", ["--force", "--sign", "-", corePath])
         return tag
     }
