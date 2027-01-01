@@ -1586,15 +1586,20 @@ final class CoreManager {
         // 解压后找 .app 并核对版本号，不对就停，旧版不动
         var newApp = ""
         if let en = fm.enumerator(atPath: work + "/x") {
-            for case let f as String in en where f.hasSuffix(".app") {
-                newApp = work + "/x/" + f; break
+            var found: [String] = []
+            for case let f as String in en where f.hasSuffix(".app") { found.append(f) }
+            if let top = found.min(by: { $0.components(separatedBy: "/").count < $1.components(separatedBy: "/").count }) {
+                newApp = work + "/x/" + top
             }
         }
         guard !newApp.isEmpty else {
             throw CoreError.msg("新版本包里没找到 App，旧版没动")
         }
-        if let plist = NSDictionary(contentsOfFile: newApp + "/Contents/Info.plist"),
-           let v = plist["CFBundleShortVersionString"] as? String, v != latestVer {
+        guard let plist = NSDictionary(contentsOfFile: newApp + "/Contents/Info.plist"),
+              let v = plist["CFBundleShortVersionString"] as? String else {
+            throw CoreError.msg("新版本包不完整（缺版本信息），旧版没动")
+        }
+        guard v == latestVer else {
             throw CoreError.msg("新版本包版本号对不上（包里 v\(v)），旧版没动")
         }
         let currentApp = Bundle.main.bundlePath
@@ -1609,11 +1614,15 @@ final class CoreManager {
         for i in $(seq 1 100); do kill -0 \(pid) 2>/dev/null || break; sleep 0.2; done
         BAK="\(currentApp).bak-\(APP_VERSION)"
         rm -rf "$BAK"
-        if mv "\(currentApp)" "$BAK" && ditto "\(newApp)" "\(currentApp)"; then
-          xattr -dr com.apple.quarantine "\(currentApp)" 2>/dev/null
-          open "\(currentApp)"
+        if mv "\(currentApp)" "$BAK"; then
+          if ditto "\(newApp)" "\(currentApp)"; then
+            xattr -dr com.apple.quarantine "\(currentApp)" 2>/dev/null
+            open "\(currentApp)"
+          else
+            rm -rf "\(currentApp)"; mv "$BAK" "\(currentApp)"; open "\(currentApp)"
+          fi
         else
-          rm -rf "\(currentApp)"; mv "$BAK" "\(currentApp)"; open "\(currentApp)"
+          open "\(currentApp)"
         fi
         """
         try sh.write(toFile: script, atomically: true, encoding: .utf8)
@@ -1644,7 +1653,10 @@ final class CoreManager {
         let api = URL(string: "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest")!
         var req = URLRequest(url: api)
         req.setValue("xiaomaomi-native", forHTTPHeaderField: "User-Agent")
-        let (data, _) = try await URLSession.shared.data(for: req)
+        let (data, kResp) = try await URLSession.shared.data(for: req)
+        if let http = kResp as? HTTPURLResponse, http.statusCode != 200 {
+            throw CoreError.msg("查内核版本失败（返回 \(http.statusCode)），稍后再试")
+        }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tag = obj["tag_name"] as? String,
               let assets = obj["assets"] as? [[String: Any]] else {
@@ -1666,6 +1678,11 @@ final class CoreManager {
         let tmpGz = home + "/mihomo.gz"
         try gz.write(to: URL(fileURLWithPath: tmpGz))
         _ = try runProcess("/bin/sh", ["-c", "/usr/bin/gzip -dc '\(tmpGz)' > '\(corePath).new'"])
+        let newSize = (try? FileManager.default.attributesOfItem(atPath: corePath + ".new")[.size] as? Int) ?? 0
+        guard newSize > 1_000_000 else {
+            try? FileManager.default.removeItem(atPath: corePath + ".new")
+            throw CoreError.msg("下载的内核包不完整，旧内核没动")
+        }
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: corePath + ".new")
         // 先备份旧内核再替换，替换失败退回，不留没内核的空档
         let bak = corePath + ".bak"
