@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import AppKit
+import ServiceManagement
 
 // 小猫咪苹果原生版 v1.04（照确认效果图：独立框统一美化/大小一致/可删可调/显示设置恢复/三主题）
 // 原生 SwiftUI，不用 Python、不开本地网页。数据目录与 v0.92 共用，
@@ -180,6 +181,9 @@ final class AppState: ObservableObject {
         started = true
         refreshStatus()
         loadPlan()
+        if settings.autoUpdate {
+            Task { if let tip = await core.checkAppUpdateOnly() { message = tip } }
+        }
         // 上次异常退出系统 DNS 还指 127.0.0.1、TUN 没跑时恢复，防全机断网
         Task { await core.cleanupStaleDns(settings: settings) }
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
@@ -192,6 +196,19 @@ final class AppState: ObservableObject {
     }
 
     func save() { core.saveSettings(settings) }
+    func setAutoStart(_ on: Bool) {
+        settings.autoStart = on
+        save()
+        do {
+            if on { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+            message = on ? "✅ 开机启动已开" : "✅ 开机启动已关"
+        } catch {
+            settings.autoStart = !on
+            save()
+            message = "❌ 开机启动设置失败：\(error.localizedDescription)"
+        }
+    }
 
     func refreshFiles() {
         configFiles = core.listConfigFiles()
@@ -296,11 +313,14 @@ final class AppState: ObservableObject {
 
     func stopKernel() {
         run("正在停止内核…") { [self] in
-            try? await core.setSystemProxyAsync(on: false, port: core.effectiveProxyPort(settings: settings))
-            settings.sysProxyOn = false
+            var note = ""
+            do {
+                try await core.setSystemProxyAsync(on: false, port: core.effectiveProxyPort(settings: settings))
+                settings.sysProxyOn = false
+            } catch { note = "（系统代理没关掉，请到系统设置关）" }
             settings.tunOn = false
             core.stopKernel()
-            return "✅ 内核已停止，常驻服务仍在后台"
+            return "✅ 内核已停止，常驻服务仍在后台" + note
         }
     }
 
@@ -308,9 +328,12 @@ final class AppState: ObservableObject {
     func updateSubscription() {
         run("正在更新订阅…") { [self] in
             let name = try await core.downloadSubscription(url: settings.subscriptionURL)
+            let prev = settings.startup
             settings.startup = name
-            try core.generateRuntime(settings: settings)
-            if running { try await core.reloadRuntime(settings: settings) }
+            do {
+                try core.generateRuntime(settings: settings)
+                if running { try await core.reloadRuntime(settings: settings) }
+            } catch { settings.startup = prev; throw error }
             return "✅ 订阅已更新：\(name)"
         }
     }
@@ -410,19 +433,28 @@ final class AppState: ObservableObject {
     func loadLogs() { logText = core.tailLog() }
     func clearLogs() { core.clearLog(); loadLogs() }
 
-    func importConfig(url: URL) {
+    func importConfig(url: URL) { importConfigs(urls: [url]) }
+    func importConfigs(urls: [URL]) {
         run("正在导入配置文件…") { [self] in
-            let name = try core.importConfig(from: url)
-            settings.startup = name
-            try core.generateRuntime(settings: settings)
-            return "✅ 已导入并设为启动配置：\(name)"
+            var last = ""
+            for url in urls { last = try core.importConfig(from: url) }
+            let prev = settings.startup
+            settings.startup = last
+            do { try core.generateRuntime(settings: settings) }
+            catch { settings.startup = prev; throw error }
+            return urls.count > 1
+                ? "✅ 已导入 \(urls.count) 个配置，启动配置：\(last)"
+                : "✅ 已导入并设为启动配置：\(last)"
         }
     }
     func useConfig(_ name: String) {
+        let prev = settings.startup
         settings.startup = name
         run("正在切换配置…") { [self] in
-            try core.generateRuntime(settings: settings)
-            if running { try await core.reloadRuntime(settings: settings) }
+            do {
+                try core.generateRuntime(settings: settings)
+                if running { try await core.reloadRuntime(settings: settings) }
+            } catch { settings.startup = prev; throw error }
             return "✅ 已设为启动配置：\(name)"
         }
     }
@@ -432,10 +464,10 @@ final class AppState: ObservableObject {
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let dst = panel.url {
             do {
-                if FileManager.default.fileExists(atPath: dst.path) {
-                    try FileManager.default.removeItem(at: dst)
-                }
-                try FileManager.default.copyItem(atPath: core.filesDir + "/" + name, toPath: dst.path)
+                let tmpDst = dst.path + ".xiaomaomi-tmp"
+                try? FileManager.default.removeItem(atPath: tmpDst)
+                try FileManager.default.copyItem(atPath: core.filesDir + "/" + name, toPath: tmpDst)
+                _ = try FileManager.default.replaceItemAt(dst, withItemAt: URL(fileURLWithPath: tmpDst))
                 message = "✅ 已下载：\(name)"
             } catch { message = "❌ 下载失败：\(error.localizedDescription)" }
         }
@@ -514,6 +546,8 @@ final class AppState: ObservableObject {
     }
     func clearData() {
         run("正在清除数据…") { [self] in
+            // 先关系统代理再清，清完不留指向死端口的代理/DNS
+            try? await core.setSystemProxyAsync(on: false, port: core.effectiveProxyPort(settings: settings))
             core.stopKernel()
             try core.clearData()
             settings = Settings()

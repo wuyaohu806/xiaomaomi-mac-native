@@ -127,6 +127,15 @@ final class CoreManager {
         speedLock.unlock()
         for p in procs where p.isRunning { p.terminate() }
     }
+    // 看门狗专用：代次已变（新一轮已开）就不杀，避免误杀下一轮
+    func cancelSpeed(ifGen gen: Int) {
+        speedLock.lock()
+        guard gen == speedGen else { speedLock.unlock(); return }
+        speedGen += 1
+        let procs = speedProcs; speedProcs = []
+        speedLock.unlock()
+        for p in procs where p.isRunning { p.terminate() }
+    }
     // 真线程结果盒子（锁保护，不捕获 var 进并发闭包）
     final class SpeedBox {
         private let lock = NSLock()
@@ -174,7 +183,7 @@ final class CoreManager {
             if !speedIsCancelled(gen),
                box.resume(SpeedOutcome(ms: nil,
                     detail: (cn ? "🇨🇳 国内测速" : "🌍 国外测速") + "：不通（10 秒无结果，请求发不出去或网络不通）")) {
-                cancelSpeed()
+                cancelSpeed(ifGen: gen)
             }
         }
         return await withCheckedContinuation { (cont: CheckedContinuation<SpeedOutcome, Never>) in
@@ -254,7 +263,7 @@ final class CoreManager {
             }
             let waitResult = group.wait(timeout: .now() + 9)
             let userCancelled = speedIsCancelled(gen)
-            if waitResult == .timedOut && !userCancelled { cancelSpeed() }
+            if waitResult == .timedOut && !userCancelled { cancelSpeed(ifGen: gen) }
             if userCancelled { return SpeedOutcome(ms: nil, detail: "") }
             var lines = ["🇨🇳 国内测速（直连，不走代理/TUN）"]
             for host in hosts {
@@ -439,8 +448,11 @@ final class CoreManager {
         } }
         if !names.contains("DIRECT") { names.append("DIRECT") }
         var out: [String:Int] = [:]
+        // 分批并发最多 10 个（照 Clash Verge），节点多时不打爆控制接口
+        for chunkStart in stride(from: 0, to: names.count, by: 10) {
+        let chunk = Array(names[chunkStart..<min(chunkStart + 10, names.count)])
         await withTaskGroup(of: (String, Int?).self) { group in
-            for name in names {
+            for name in chunk {
                 group.addTask { [self] in
                     let enc = pathEncode(name)
                     let path = "/proxies/\(enc)/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=5000"
@@ -449,6 +461,7 @@ final class CoreManager {
                 }
             }
             for await (name, ms) in group { if let ms = ms, ms > 0 { out[name] = ms } }
+        }
         }
         return out
     }
@@ -474,7 +487,9 @@ final class CoreManager {
         return name
     }
     func deleteConfig(_ name: String) throws {
-        try FileManager.default.removeItem(atPath: filesDir + "/" + name)
+        let safe = (name as NSString).lastPathComponent
+        guard safe == name, !safe.isEmpty else { throw CoreError.msg("文件名不正确") }
+        try FileManager.default.removeItem(atPath: filesDir + "/" + safe)
     }
     func downloadSubscription(url: String) async throws -> String {
         let u = url.trimmingCharacters(in: .whitespaces)
@@ -487,8 +502,26 @@ final class CoreManager {
         guard (resp as? HTTPURLResponse)?.statusCode == 200, data.count > 100 else {
             throw CoreError.msg("订阅下载失败，检查订阅地址和网络")
         }
+        // 校验像 Clash 配置才替换，下载到网页/空内容不覆盖好订阅
+        let text = String(data: data, encoding: .utf8) ?? ""
+        guard text.contains("proxies:") || text.contains("proxy-providers:")
+                || text.contains("proxy-groups:") else {
+            throw CoreError.msg("订阅内容不对（不是配置文件），旧订阅没动")
+        }
         let name = "订阅.yaml"
-        try data.write(to: URL(fileURLWithPath: filesDir + "/" + name), options: .atomic)
+        let dst = filesDir + "/" + name
+        let bak = dst + ".bak"
+        let hadOld = FileManager.default.fileExists(atPath: dst)
+        if hadOld {
+            try? FileManager.default.removeItem(atPath: bak)
+            try? FileManager.default.copyItem(atPath: dst, toPath: bak)
+        }
+        do {
+            try data.write(to: URL(fileURLWithPath: dst), options: .atomic)
+        } catch {
+            if hadOld { try? FileManager.default.copyItem(atPath: bak, toPath: dst) }
+            throw error
+        }
         return name
     }
 
@@ -782,18 +815,25 @@ final class CoreManager {
             .filter { $0.range(of: "^external-ui", options: .regularExpression) == nil }
             .joined(separator: "\n")
         var head = ""
+        let mixedPort = (1...65535).contains(settings.mixedPort) ? settings.mixedPort : 7890
+        let panelPort = (1...65535).contains(settings.panelPort) ? settings.panelPort : 9091
         if !hasTop("mixed-port", in: text) && !hasTop("port", in: text) {
-            head += "mixed-port: \(settings.mixedPort)\n"
+            head += "mixed-port: \(mixedPort)\n"
         }
         if !hasTop("external-controller", in: text) {
-            head += "external-controller: 127.0.0.1:\(settings.panelPort)\n"
+            head += "external-controller: 127.0.0.1:\(panelPort)\n"
         }
         if !hasTop("secret", in: text) && !settings.secret.isEmpty {
-            head += "secret: \(settings.secret)\n"
+            let esc = settings.secret.replacingOccurrences(of: "'", with: "''")
+            head += "secret: '\(esc)'\n"
         }
         if !hasTop("allow-lan", in: text) { head += "allow-lan: \(settings.allowLan)\n" }
-        if !hasTop("mode", in: text) { head += "mode: \(settings.runMode)\n" }
-        if !hasTop("log-level", in: text) { head += "log-level: \(settings.logLevel)\n" }
+        if !hasTop("mode", in: text) {
+            head += "mode: \(["rule", "direct", "global"].contains(settings.runMode) ? settings.runMode : "rule")\n"
+        }
+        if !hasTop("log-level", in: text) {
+            head += "log-level: \(["debug", "info", "warning", "error", "silent"].contains(settings.logLevel) ? settings.logLevel : "warning")\n"
+        }
         text = head + text
         // v1.05 照 Mac App 版 v1.03 修 TUN 上不了网：系统 DNS 是路由器
         // 10.0.0.1，10/8 在 route-exclude 里，DNS 不进 TUN、劫持不到、
@@ -801,7 +841,7 @@ final class CoreManager {
         // 却通）。TUN 时 dns.listen 强制 53 + 系统 DNS 切 127.0.0.1
         // （备份/恢复见 setSystemDnsTun），dns-hijack 保留兜底。
         let dnsPort = settings.tunOn ? 53 : 1053
-        if !hasTop("dns", in: text) {
+        if !hasTop("dns", in: text) && (settings.dnsOverride || settings.tunOn) {
             text += """
 
             dns:
@@ -817,7 +857,7 @@ final class CoreManager {
               nameserver: [\(settings.dnsCn)]
               fallback: [\(settings.dnsForeign), 223.5.5.5, 119.29.29.29]
             """
-        } else {
+        } else if hasTop("dns", in: text) && (settings.dnsOverride || settings.tunOn) {
             text = setBlockField(text, block: "dns", field: "enable", value: "true")
             let curListen = blockFieldValue(text, block: "dns", field: "listen")
             let curPort = portOf(curListen)
@@ -844,12 +884,14 @@ final class CoreManager {
                 text = setBlockField(text, block: "dns", field: "fake-ip-filter",
                     value: "['*.lan', '*.local', '*.home.arpa', '+.msftconnecttest.com', '+.msftncsi.com', '*.in-addr.arpa']")
             }
-            // 国内直连兜底只补不删（DoH-only 死循环，历史问题）
-            text = ensureDnsList(text, field: "default-nameserver", front: true)
-            text = ensureDnsList(text, field: "proxy-server-nameserver", front: true)
-            text = ensureDnsList(text, field: "direct-nameserver", front: true)
-            text = ensureDnsList(text, field: "nameserver", front: false)
-            text = ensureDnsList(text, field: "fallback", front: false)
+            if settings.dnsOverride {
+                // 国内直连兜底只补不删（DoH-only 死循环，历史问题）
+                text = ensureDnsList(text, field: "default-nameserver", front: true)
+                text = ensureDnsList(text, field: "proxy-server-nameserver", front: true)
+                text = ensureDnsList(text, field: "direct-nameserver", front: true)
+                text = ensureDnsList(text, field: "nameserver", front: false)
+                text = ensureDnsList(text, field: "fallback", front: false)
+            }
         }
         // TUN 必需例外强制（配置文件优先的例外，不强制 TUN 形同虚设）
         if !hasTop("tun", in: text) {
@@ -887,7 +929,14 @@ final class CoreManager {
             }
             text = setBlockField(text, block: "tun", field: "auto-detect-interface",
                                  value: "\(settings.tunAutoDetect)")
-            text = setBlockField(text, block: "tun", field: "dns-hijack", value: "[any:53]")
+            let hijack = settings.tunHijack.trimmingCharacters(in: .whitespaces)
+            let hijackOk = hijack.range(of: "^[A-Za-z0-9_.:-]+$", options: .regularExpression) != nil
+            text = setBlockField(text, block: "tun", field: "dns-hijack",
+                                 value: "[\(hijackOk && !hijack.isEmpty ? hijack : "any:53")]")
+            let wantDev = settings.tunDevice.trimmingCharacters(in: .whitespaces)
+            if wantDev.range(of: "^utun[0-9]+$", options: .regularExpression) != nil {
+                text = setBlockField(text, block: "tun", field: "device", value: wantDev)
+            }
             if !blockHasField(text, block: "tun", field: "mtu") {
                 let mtu = (576...9000).contains(settings.tunMtu) ? settings.tunMtu : 1500
                 text = setBlockField(text, block: "tun", field: "mtu", value: "\(mtu)")
@@ -900,6 +949,12 @@ final class CoreManager {
             let cfgExcl = listItems(blockFieldValue(text, block: "tun",
                                                     field: "route-exclude-address"))
             for x in cfgExcl where !["0.0.0.0/0", "198.18.0.0/15", "198.18.0.0/16"].contains(x) {
+                if !excl.contains(x) { excl.append(x) }
+            }
+            for x in settings.tunExclude.split(separator: ",")
+                .map({ $0.trimmingCharacters(in: .whitespaces) })
+                .filter({ $0.range(of: "^[0-9.]+/[0-9]+$", options: .regularExpression) != nil })
+                where !["0.0.0.0/0", "198.18.0.0/15", "198.18.0.0/16"].contains(x) {
                 if !excl.contains(x) { excl.append(x) }
             }
             text = setBlockField(text, block: "tun", field: "route-exclude-address",
@@ -1347,13 +1402,21 @@ final class CoreManager {
         return parseFakeIpAnswer(Array(data[0..<n]))
     }
     private func parseFakeIpAnswer(_ data: [UInt8]) -> Bool {
-        func u16(_ i: Int) -> Int { (Int(data[i]) << 8) | Int(data[i + 1]) }
+        guard data.count >= 12 else { return false }
+        func u16(_ i: Int) -> Int {
+            guard i >= 0, i + 1 < data.count else { return 0 }
+            return (Int(data[i]) << 8) | Int(data[i + 1])
+        }
         let qd = u16(4)
         let an = u16(6)
         var off = 12
         for _ in 0..<qd {
-            while off < data.count && data[off] != 0 { off += Int(data[off]) + 1 }
+            while off < data.count && data[off] != 0 {
+                if data[off] & 0xc0 == 0xc0 { off += 1; break }
+                off += Int(data[off]) + 1
+            }
             off += 5
+            if off > data.count { return false }
         }
         for _ in 0..<an {
             if off >= data.count { return false }
@@ -1529,7 +1592,7 @@ final class CoreManager {
         }
     }
     func closeConnection(_ id: String, settings: Settings) async {
-        _ = await controller("DELETE", "/connections/\(id)", settings: settings)
+        _ = await controller("DELETE", "/connections/\(pathEncode(id))", settings: settings)
     }
     func tailLog() -> String {
         guard let text = try? String(contentsOfFile: logPath, encoding: .utf8) else {
@@ -1541,6 +1604,24 @@ final class CoreManager {
 
     // MARK: 更新（v1.24 真在线更新：查新版→下载 zip→解压核对版本→
     // 后台脚本等本进程退出后备份旧版、替换、失败退回、重新打开）
+    /// 自动检查更新只查不装：有新版提示，点检查更新才真更新
+    func checkAppUpdateOnly() async -> String? {
+        let url = URL(string: "https://api.github.com/repos/wuyaohu806/xiaomaomi-mac-native/releases?per_page=100")!
+        var req = URLRequest(url: url)
+        req.setValue("xiaomaomi-native", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 15
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+        let tags = list.filter {
+            (($0["tag_name"] as? String) ?? "").hasPrefix("native-v")
+                && ($0["prerelease"] as? Bool) != true && ($0["draft"] as? Bool) != true
+        }.compactMap { $0["tag_name"] as? String }
+        guard let latest = tags.max(by: { versionLess($0, $1) }) else { return nil }
+        let ver = String(latest.dropFirst("native-v".count))
+        return versionLess(APP_VERSION, ver)
+            ? "有新版本 v\(ver)，点检查更新升级" : nil
+    }
     func performAppUpdate() async throws -> String {
         let url = URL(string: "https://api.github.com/repos/wuyaohu806/xiaomaomi-mac-native/releases?per_page=100")!
         var req = URLRequest(url: url)
@@ -1553,7 +1634,11 @@ final class CoreManager {
         guard let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             throw CoreError.msg("检查更新失败，稍后再试")
         }
-        let releases = list.filter { (($0["tag_name"] as? String) ?? "").hasPrefix("native-v") }
+        let releases = list.filter {
+            (($0["tag_name"] as? String) ?? "").hasPrefix("native-v")
+                && ($0["prerelease"] as? Bool) != true
+                && ($0["draft"] as? Bool) != true
+        }
         guard let latest = releases.max(by: {
             versionLess(($0["tag_name"] as? String) ?? "", ($1["tag_name"] as? String) ?? "")
         }), let tag = latest["tag_name"] as? String else {
@@ -1577,7 +1662,7 @@ final class CoreManager {
             throw CoreError.msg("下载新版本失败（返回 \(http.statusCode)），旧版没动")
         }
         let fm = FileManager.default
-        let work = NSTemporaryDirectory() + "xiaomaomi-update-\(latestVer)"
+        let work = NSTemporaryDirectory() + "xiaomaomi-update-\(latestVer)-" + UUID().uuidString
         try? fm.removeItem(atPath: work)
         try fm.createDirectory(atPath: work, withIntermediateDirectories: true)
         let zipPath = work + "/update.zip"
@@ -1609,20 +1694,24 @@ final class CoreManager {
         // 替换脚本：等本进程退出→旧版改名备份→新版移入→失败退回→打开新版
         let pid = ProcessInfo.processInfo.processIdentifier
         let script = work + "/swap.sh"
+        func q(_ s: String) -> String {
+            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
         let sh = """
         #!/bin/sh
         for i in $(seq 1 100); do kill -0 \(pid) 2>/dev/null || break; sleep 0.2; done
-        BAK="\(currentApp).bak-\(APP_VERSION)"
+        if kill -0 \(pid) 2>/dev/null; then exit 1; fi
+        CUR=\(q(currentApp)); NEW=\(q(newApp)); BAK=\(q(currentApp + ".bak-" + APP_VERSION))
         rm -rf "$BAK"
-        if mv "\(currentApp)" "$BAK"; then
-          if ditto "\(newApp)" "\(currentApp)"; then
-            xattr -dr com.apple.quarantine "\(currentApp)" 2>/dev/null
-            open "\(currentApp)"
+        if mv "$CUR" "$BAK"; then
+          if ditto "$NEW" "$CUR"; then
+            xattr -dr com.apple.quarantine "$CUR" 2>/dev/null
+            open "$CUR"
           else
-            rm -rf "\(currentApp)"; mv "$BAK" "\(currentApp)"; open "\(currentApp)"
+            rm -rf "$CUR"; mv "$BAK" "$CUR"; open "$CUR"
           fi
         else
-          open "\(currentApp)"
+          open "$CUR"
         fi
         """
         try sh.write(toFile: script, atomically: true, encoding: .utf8)
@@ -1677,7 +1766,23 @@ final class CoreManager {
         }
         let tmpGz = home + "/mihomo.gz"
         try gz.write(to: URL(fileURLWithPath: tmpGz))
-        _ = try runProcess("/bin/sh", ["-c", "/usr/bin/gzip -dc '\(tmpGz)' > '\(corePath).new'"])
+        // 直接跑 gzip 写文件，不拼 shell 字符串（路径带空格/引号也不断）
+        _ = FileManager.default.createFile(atPath: corePath + ".new", contents: nil)
+        guard let outFh = FileHandle(forWritingAtPath: corePath + ".new") else {
+            throw CoreError.msg("内核解压失败，旧内核没动")
+        }
+        let gp = Process()
+        gp.executableURL = URL(fileURLWithPath: "/usr/bin/gzip")
+        gp.arguments = ["-dc", tmpGz]
+        gp.standardOutput = outFh
+        gp.standardError = FileHandle.nullDevice
+        try gp.run()
+        gp.waitUntilExit()
+        try? outFh.close()
+        guard gp.terminationStatus == 0 else {
+            try? FileManager.default.removeItem(atPath: corePath + ".new")
+            throw CoreError.msg("内核包解压失败，旧内核没动")
+        }
         let newSize = (try? FileManager.default.attributesOfItem(atPath: corePath + ".new")[.size] as? Int) ?? 0
         guard newSize > 1_000_000 else {
             try? FileManager.default.removeItem(atPath: corePath + ".new")

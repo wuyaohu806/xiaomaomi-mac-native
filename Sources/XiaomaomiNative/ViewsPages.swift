@@ -179,8 +179,8 @@ struct FilesPage: View {
                       allowedContentTypes: [UTType(filenameExtension: "yaml") ?? .data,
                                             UTType(filenameExtension: "yml") ?? .data, .plainText],
                       allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result {
-                for url in urls { state.importConfig(url: url) }
+            if case .success(let urls) = result, !urls.isEmpty {
+                state.importConfigs(urls: urls)
             }
         }
         .onAppear { state.refreshFiles() }
@@ -248,12 +248,19 @@ struct FilesPage: View {
                     .cornerRadius(18)
                     .onTapGesture { showImporter = true }
                     .onDrop(of: [.fileURL], isTargeted: $dropOver) { providers in
+                        // 多个文件收集齐一次导入，逐个调会被 busy 锁吞掉后面的
+                        let group = DispatchGroup()
+                        final class UrlBox: @unchecked Sendable { var urls: [URL] = [] }
+                        let box = UrlBox(); let lock = NSLock()
                         for p in providers {
+                            group.enter()
                             _ = p.loadObject(ofClass: URL.self) { url, _ in
-                                if let url = url {
-                                    Task { @MainActor in state.importConfig(url: url) }
-                                }
+                                if let url = url { lock.lock(); box.urls.append(url); lock.unlock() }
+                                group.leave()
                             }
+                        }
+                        group.notify(queue: .main) {
+                            if !box.urls.isEmpty { state.importConfigs(urls: box.urls) }
                         }
                         return true
                     }
@@ -537,7 +544,10 @@ struct AdvancedPage: View {
             VStack(spacing: 0) {
                 field("代理端口") { numField($state.settings.mixedPort) }
                 field("控制端口") { numField($state.settings.panelPort) }
-                field("开机启动", isSwitch: true) { switchToggle($state.settings.autoStart) }
+                field("开机启动", isSwitch: true) {
+                    RouterSwitch(isOn: Binding(get: { state.settings.autoStart },
+                                               set: { state.setAutoStart($0) }), small: true)
+                }
                 field("局域网访问", isSwitch: true) { switchToggle($state.settings.allowLan) }
                 field("控制密码", note: "配置文件里有密码时自动用文件里的") {
                     RouterTextField(placeholder: "", text: $state.settings.secret, secure: true)
@@ -636,7 +646,7 @@ struct AdvancedPage: View {
                     Button("更新规则") { state.updateRules() }.buttonStyle(GrayButton())
                     Button("更新地理数据") { state.updateGeoData() }.buttonStyle(GrayButton())
                 }.disabled(state.busy)
-                Text("一键升级软件：检查更新后按提示下载新版安装即可，下载会智能选源（能直连 GitHub 就直连，不行走镜像，慢了自动切源续传）。")
+                Text("一键升级软件：点检查更新，有新版自动下载替换重启，旧版自动备份，失败退回旧版。")
                     .font(.system(size: 13)).foregroundColor(T.sub)
                 saveButton("保存更新")
             }
